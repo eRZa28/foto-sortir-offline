@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
@@ -12,6 +13,7 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.io.Serializable
 import kotlin.math.abs
 
 enum class KategoriSortir(val folderName: String) {
@@ -28,7 +30,17 @@ data class HasilSortir(
     val sampah: Int = 0,
     val lainnya: Int = 0,
     val gagal: Int = 0
-)
+) : Serializable
+
+data class ProgressSortir(
+    val current: Int = 0,
+    val total: Int = 0,
+    val percent: Int = 0,
+    val namaFile: String = "",
+    val isRunning: Boolean = false,
+    val isDone: Boolean = false,
+    val hasil: HasilSortir? = null
+) : Serializable
 
 class FotoSorterEngine(private val context: Context) {
 
@@ -42,7 +54,10 @@ class FotoSorterEngine(private val context: Context) {
 
     private val faceDetector by lazy {
         val options = FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
+            .setMinFaceSize(0.04f)
             .build()
         FaceDetection.getClient(options)
     }
@@ -54,7 +69,8 @@ class FotoSorterEngine(private val context: Context) {
     fun prosesFolder(
         treeUri: Uri,
         dryRun: Boolean = false,
-        onProgress: (current: Int, total: Int, namaFile: String) -> Unit = { _, _, _ -> }
+        shouldStop: () -> Boolean = { false },
+        onProgress: (ProgressSortir) -> Unit = {}
     ): HasilSortir {
         val rootDir = DocumentFile.fromTreeUri(context, treeUri) ?: return HasilSortir()
 
@@ -70,6 +86,17 @@ class FotoSorterEngine(private val context: Context) {
             file.isFile && isImage(file)
         }
 
+        val total = candidates.size
+        if (total == 0) {
+            val empty = HasilSortir()
+            onProgress(ProgressSortir(0, 0, 100, "", isRunning = false, isDone = true, hasil = empty))
+            return empty
+        }
+
+        val prefs = context.getSharedPreferences("sortir_done_cache", Context.MODE_PRIVATE)
+        val cacheKey = "done_${treeUri}"
+        val doneSet = if (!dryRun) prefs.getStringSet(cacheKey, emptySet())?.toMutableSet() ?: mutableSetOf() else mutableSetOf()
+
         var countWajah = 0
         var countDok = 0
         var countSampah = 0
@@ -77,8 +104,26 @@ class FotoSorterEngine(private val context: Context) {
         var countGagal = 0
 
         candidates.forEachIndexed { index, file ->
+            if (shouldStop()) return@forEachIndexed
+
             val nama = file.name ?: "file_${index + 1}"
-            onProgress(index + 1, candidates.size, nama)
+            val sig = "$nama:${file.length()}:${file.lastModified()}"
+            val pct = (((index + 1).toFloat() / total) * 100).toInt().coerceIn(0, 100)
+
+            onProgress(
+                ProgressSortir(
+                    current = index + 1,
+                    total = total,
+                    percent = pct,
+                    namaFile = nama,
+                    isRunning = true,
+                    isDone = false
+                )
+            )
+
+            if (!dryRun && doneSet.contains(sig)) {
+                return@forEachIndexed
+            }
 
             val kategori = klasifikasikan(file)
             if (kategori == null) {
@@ -96,18 +141,40 @@ class FotoSorterEngine(private val context: Context) {
             if (!dryRun) {
                 val destDir = targetDirs[kategori] ?: rootDir
                 val ok = pindahkanFile(file, destDir, nama)
-                if (!ok) countGagal++
+                if (ok) {
+                    doneSet.add(sig)
+                } else {
+                    countGagal++
+                }
             }
         }
 
-        return HasilSortir(
-            totalDiproses = candidates.size,
+        if (!dryRun) {
+            prefs.edit().putStringSet(cacheKey, doneSet).apply()
+        }
+
+        val hasil = HasilSortir(
+            totalDiproses = total,
             wajah = countWajah,
             dokumenPenting = countDok,
             sampah = countSampah,
             lainnya = countLain,
             gagal = countGagal
         )
+
+        onProgress(
+            ProgressSortir(
+                current = total,
+                total = total,
+                percent = 100,
+                namaFile = "Selesai",
+                isRunning = false,
+                isDone = true,
+                hasil = hasil
+            )
+        )
+
+        return hasil
     }
 
     private fun isImage(file: DocumentFile): Boolean {
@@ -121,8 +188,7 @@ class FotoSorterEngine(private val context: Context) {
 
     private fun klasifikasikan(file: DocumentFile): KategoriSortir? {
         val uri = file.uri
-        val bitmap = decodeSampledBitmap(uri, maxSide = 1024) ?: return null
-
+        val bitmap = decodeSampledBitmap(uri, maxSide = 1280) ?: return null
         val image = InputImage.fromBitmap(bitmap, 0)
 
         val faces = runCatching { Tasks.await(faceDetector.process(image)) }.getOrNull()
@@ -132,7 +198,7 @@ class FotoSorterEngine(private val context: Context) {
                 val imgArea = (bitmap.width * bitmap.height).coerceAtLeast(1).toFloat()
                 boxArea / imgArea
             }
-            if (maxAreaRatio >= 0.02f) {
+            if (maxAreaRatio >= 0.005f || faces.size >= 1) {
                 bitmap.recycle()
                 return KategoriSortir.WAJAH
             }
@@ -211,24 +277,70 @@ class FotoSorterEngine(private val context: Context) {
     }
 
     private fun pindahkanFile(source: DocumentFile, destDir: DocumentFile, namaAsli: String): Boolean {
-        val mime = source.type ?: "image/jpeg"
         val namaUnik = buatNamaUnik(destDir, namaAsli)
+        val expectedSize = source.length()
+
+        val parentUri = getParentDocumentUri(source.uri)
+        if (parentUri != null) {
+            val movedUri = runCatching {
+                DocumentsContract.moveDocument(
+                    context.contentResolver,
+                    source.uri,
+                    parentUri,
+                    destDir.uri
+                )
+            }.getOrNull()
+
+            if (movedUri != null) {
+                val movedDoc = DocumentFile.fromSingleUri(context, movedUri)
+                if (movedDoc != null && namaUnik != namaAsli) {
+                    runCatching { movedDoc.renameTo(namaUnik) }
+                }
+                return true
+            }
+        }
+
+        val mime = source.type ?: "image/jpeg"
         val target = destDir.createFile(mime, namaUnik) ?: return false
 
         val copyOk = runCatching {
             context.contentResolver.openInputStream(source.uri)?.use { input ->
-                context.contentResolver.openOutputStream(target.uri)?.use { output ->
-                    input.copyTo(output)
+                context.contentResolver.openOutputStream(target.uri, "wt")?.use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                    }
+                    output.flush()
                 }
             }
             true
         }.getOrDefault(false)
 
-        if (!copyOk) {
+        val targetSize = target.length()
+        val verified = copyOk && target.exists() && (expectedSize <= 0L || targetSize == expectedSize)
+        if (!verified) {
             target.delete()
             return false
         }
         return source.delete()
+    }
+
+    private fun getParentDocumentUri(documentUri: Uri): Uri? {
+        return runCatching {
+            val treeDocId = DocumentsContract.getTreeDocumentId(documentUri)
+            val docId = DocumentsContract.getDocumentId(documentUri)
+            val parentId = if (docId.contains(':')) {
+                val prefix = docId.substringBefore(':')
+                val path = docId.substringAfter(':')
+                val lastSlash = path.lastIndexOf('/')
+                if (lastSlash > 0) "$prefix:${path.substring(0, lastSlash)}" else treeDocId
+            } else {
+                treeDocId
+            }
+            DocumentsContract.buildDocumentUriUsingTree(documentUri, parentId)
+        }.getOrNull()
     }
 
     private fun buatNamaUnik(destDir: DocumentFile, namaAsli: String): String {
