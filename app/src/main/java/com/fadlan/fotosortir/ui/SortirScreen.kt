@@ -6,17 +6,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.fadlan.fotosortir.sorter.HasilSortir
+import com.fadlan.fotosortir.sorter.ProgressSortir
 
 @Composable
 fun SortirScreen(
     selectedUri: Uri?,
-    isRunning: Boolean,
-    progressText: String,
-    hasil: HasilSortir?,
+    progress: ProgressSortir,
     onPickFolder: () -> Unit,
-    onRunSortir: (dryRun: Boolean) -> Unit
+    onRunSortir: (dryRun: Boolean) -> Unit,
+    onStopSortir: () -> Unit
 ) {
+    val isRunning = progress.isRunning
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -25,7 +26,7 @@ fun SortirScreen(
     ) {
         Text("Foto Sortir Offline", style = MaterialTheme.typography.headlineSmall)
         Text(
-            "Output otomatis dibuat di dalam folder pilihanmu: Wajah, Dokumen_Penting, Karantina_Sampah, Lainnya.",
+            "Output otomatis di dalam folder pilihanmu: Wajah, Dokumen_Penting, Karantina_Sampah, Lainnya.",
             style = MaterialTheme.typography.bodyMedium
         )
 
@@ -54,11 +55,35 @@ fun SortirScreen(
             }
         }
 
-        if (progressText.isNotBlank()) {
-            Text(progressText, style = MaterialTheme.typography.bodyMedium)
+        if (isRunning) {
+            OutlinedButton(onClick = onStopSortir, modifier = Modifier.fillMaxWidth()) {
+                Text("Hentikan Proses")
+            }
         }
 
-        hasil?.let { h ->
+        if (progress.total > 0 || isRunning) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        if (progress.isDone) "Selesai" else "Memproses ${progress.current}/${progress.total}",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text("${progress.percent}%", style = MaterialTheme.typography.titleMedium)
+                }
+                LinearProgressIndicator(
+                    progress = { (progress.percent / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (progress.namaFile.isNotBlank()) {
+                    Text("File: ${progress.namaFile}", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        progress.hasil?.let { h ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Ringkasan", style = MaterialTheme.typography.titleMedium)
